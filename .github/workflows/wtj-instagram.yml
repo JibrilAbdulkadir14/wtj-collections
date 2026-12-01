@@ -1,0 +1,73 @@
+name: WTJ Instagram collections
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Add posts after checking both collections (unchecked is a read-only preview)
+        type: boolean
+        default: false
+      limit:
+        description: Maximum additions across both collections
+        type: choice
+        options: ['1', '5', '10', '20']
+        default: '1'
+  schedule:
+    # Four runs daily in Calgary, staggered from the podcast schedules.
+    - cron: '17 */6 * * *'
+      timezone: 'America/Edmonton'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wtj-instagram-collections
+  cancel-in-progress: false
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify both collections and safety rules
+        run: python -m unittest discover -s tests -v
+
+  collections:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.WTJ_INSTAGRAM_ENABLED == 'true') }}
+    needs: offline-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the isolated Instagram client
+        run: python -m pip install -r requirements.txt
+      - name: Preview or synchronize the WTJ collections
+        env:
+          IG_USERNAME: ${{ secrets.IG_USERNAME }}
+          IG_PASSWORD: ${{ secrets.IG_PASSWORD }}
+          IG_SESSION: ${{ secrets.IG_SESSION }}
+          EVENT_NAME: ${{ github.event_name }}
+          APPLY_REQUESTED: ${{ inputs.apply }}
+          APPLY_LIMIT: ${{ inputs.limit }}
+        shell: bash
+        run: |
+          if [[ "$EVENT_NAME" == 'schedule' ]]; then
+            python runner.py --apply --limit 20
+          elif [[ "$APPLY_REQUESTED" == 'true' ]]; then
+            python runner.py --apply --limit "$APPLY_LIMIT"
+          else
+            python runner.py
+          fi
