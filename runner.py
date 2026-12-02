@@ -9,10 +9,11 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 from engine import Post, SafetyStop, apply_plans, make_plan, verify_collection
@@ -29,7 +30,6 @@ COMMON_SOURCES = (
 SOURCES = COMMON_SOURCES + ("thecarolinalifestyle",)
 EXPECTED_ACCOUNT = "jibr.il_"
 MAX_PAGES = 500
-CUTOFF_BUFFER = timedelta(days=3)
 
 
 @dataclass(frozen=True)
@@ -45,14 +45,20 @@ COLLECTIONS = {
 }
 
 
-def redact(message: str) -> str:
-    """Strip secrets or session tokens from any log/error output."""
-    text = str(message or "")
-    for env_key in ("IG_PASSWORD", "IG_SESSION"):
-        secret = os.environ.get(env_key, "").strip()
-        if secret and len(secret) >= 4:
-            text = text.replace(secret, "[REDACTED]")
-    return text[:300]
+def safe_exception(exc: Exception) -> str:
+    """Describe known failure fields without logging an exception or response body."""
+    name = type(exc).__name__
+    parts = [name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}", name) else "Error"]
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        parts.append(f"HTTP {status}")
+    error_type = getattr(exc, "error_type", None)
+    if error_type in {"needs_upgrade", "challenge_required", "login_required", "rate_limit_error"}:
+        parts.append(error_type)
+    elif "your version of instagram is out of date" in str(exc).lower():
+        parts.append("app_out_of_date")
+    return ", ".join(parts)
 
 
 def build_plans(
@@ -86,7 +92,10 @@ class InstagramReader:
 
     def request(self, endpoint, **kwargs):
         time.sleep(random.uniform(2.0, 4.5))
-        result = self.client.private_request(endpoint, **kwargs)
+        try:
+            result = self.client.private_request(endpoint, **kwargs)
+        except Exception as exc:
+            raise SafetyStop(f"Instagram request {endpoint} failed ({safe_exception(exc)}).") from None
         if not isinstance(result, dict) or result.get("status", "ok") != "ok":
             raise SafetyStop(f"Instagram did not return a successful response for {endpoint}.")
         return result
@@ -99,28 +108,15 @@ class InstagramReader:
             if not isinstance(data, list):
                 raise SafetyStop("Instagram returned an incomplete page.")
             yield data
-            if more is False or not more:
-                return
             if not next_cursor:
+                if more:
+                    raise SafetyStop("Instagram reported another page without a cursor; scan is incomplete.")
                 return
             if not data or next_cursor in seen:
                 raise SafetyStop("Instagram pagination did not make progress.")
             seen.add(next_cursor)
             cursor = str(next_cursor)
         raise SafetyStop("The page limit was reached before the scan completed.")
-
-    @staticmethod
-    def is_pinned(raw) -> bool:
-        if not isinstance(raw, dict):
-            return False
-        media = raw.get("media") if isinstance(raw.get("media"), dict) else raw
-        if not isinstance(media, dict):
-            return False
-        return bool(
-            media.get("timeline_pinned_user_ids")
-            or media.get("clips_tab_pinned_user_ids")
-            or media.get("is_pinned")
-        )
 
     def post(self, raw):
         try:
@@ -159,9 +155,9 @@ class InstagramReader:
                 params["max_id"] = cursor
             data = self.request("collections/list/", params=params)
             return (
-                data.get("items") or [],
+                data.get("items"),
                 data.get("next_max_id") or data.get("max_id"),
-                bool(data.get("more_available")),
+                data.get("more_available"),
             )
 
         return [item for page in self.pages(get_page) for item in page]
@@ -191,9 +187,9 @@ class InstagramReader:
             params["max_id"] = cursor
         data = self.request(f"feed/collection/{COLLECTIONS[key].collection_id}/", params=params)
         return (
-            data.get("items") or [],
+            data.get("items"),
             data.get("next_max_id") or data.get("max_id"),
-            bool(data.get("more_available")),
+            data.get("more_available"),
         )
 
     def collection(self, key, *, check_order: bool = True):
@@ -213,23 +209,12 @@ class InstagramReader:
         verify_collection(posts, check_order=check_order)
         return posts
 
-    def verify_saved_on_first_page(self, key: str, expected_recent_pks: list[str]) -> None:
-        if not expected_recent_pks:
-            return
-        time.sleep(4.0)
+    def collection_head(self, key):
         raw, _, _ = self.collection_page(key)
-        head_pks = {self.post(item).pk for item in raw}
-        if len(expected_recent_pks) <= len(head_pks):
-            missing = [pk for pk in expected_recent_pks if pk not in head_pks]
-            if missing:
-                time.sleep(5.0)
-                raw, _, _ = self.collection_page(key)
-                head_pks = {self.post(item).pk for item in raw}
-                missing = [pk for pk in expected_recent_pks if pk not in head_pks]
-                if missing:
-                    raise SafetyStop(
-                        f"Saved post(s) {missing} did not appear on page 1 of '{COLLECTIONS[key].name}'."
-                    )
+        if not isinstance(raw, list):
+            raise SafetyStop(f"Instagram returned an incomplete page for '{COLLECTIONS[key].name}'.")
+        # Metadata counts can be stale; compare the ordered page itself.
+        return [self.post(item) for item in raw], None
 
     def resolve_user_id(self, username: str) -> str:
         if username in self._user_id_cache:
@@ -242,20 +227,7 @@ class InstagramReader:
         self._user_id_cache[username] = str(user_id)
         return str(user_id)
 
-    def _collect_with_cutoff(self, read_page, cutoff: Optional[datetime]) -> list[Post]:
-        collected: list[Post] = []
-        for page in self.pages(read_page):
-            unpinned_dates: list[datetime] = []
-            for raw in page:
-                post = self.post(raw)
-                collected.append(post)
-                if not self.is_pinned(raw):
-                    unpinned_dates.append(post.taken_at)
-            if cutoff is not None and unpinned_dates and all(dt < cutoff for dt in unpinned_dates):
-                break
-        return collected
-
-    def user_posts(self, username, cutoff: Optional[datetime] = None):
+    def user_posts(self, username):
         user_id = self.resolve_user_id(username)
 
         def feed(cursor):
@@ -265,7 +237,7 @@ class InstagramReader:
             if cursor:
                 params["max_id"] = cursor
             data = self.request(f"feed/user/{user_id}/", params=params)
-            return data.get("items") or [], data.get("next_max_id"), bool(data.get("more_available"))
+            return data.get("items"), data.get("next_max_id"), data.get("more_available")
 
         def reels(cursor):
             payload = {
@@ -279,15 +251,18 @@ class InstagramReader:
             paging = data.get("paging_info") or {}
             if not isinstance(paging, dict):
                 raise SafetyStop("Instagram did not provide Reels pagination information.")
-            return data.get("items") or [], paging.get("max_id"), bool(paging.get("more_available"))
+            return data.get("items"), paging.get("max_id"), paging.get("more_available")
 
-        feed_posts = self._collect_with_cutoff(feed, cutoff)
-        reel_posts = self._collect_with_cutoff(reels, cutoff)
+        feed_posts = [self.post(item) for page in self.pages(feed) for item in page]
+        reel_posts = [self.post(item) for page in self.pages(reels) for item in page]
         if not feed_posts and not reel_posts:
             raise SafetyStop(f"Source account @{username} returned no posts or Reels; scan is unverified.")
 
         deduped: dict[str, Post] = {}
         for post in feed_posts + reel_posts:
+            previous = deduped.get(post.pk)
+            if previous is not None and previous.taken_at != post.taken_at:
+                raise SafetyStop(f"Source @{username} returned conflicting timestamps for one post.")
             deduped[post.pk] = post
 
         print(
@@ -298,10 +273,16 @@ class InstagramReader:
 
     def save(self, key, post):
         time.sleep(random.uniform(8.0, 15.0))
-        return (
-            self.client.media_save(post.pk, collection_pk=int(COLLECTIONS[key].collection_id))
-            is True
-        )
+        try:
+            return (
+                self.client.media_save(post.pk, collection_pk=int(COLLECTIONS[key].collection_id))
+                is True
+            )
+        except Exception as exc:
+            raise SafetyStop(
+                f"The save outcome for '{COLLECTIONS[key].name}' is unknown "
+                f"({safe_exception(exc)}). Inspect both collections before retrying."
+            ) from None
 
 
 def create_client():
@@ -330,7 +311,7 @@ def create_client():
 
     current = None
     if session:
-        if session.startswith("{"):
+        if session.startswith(("{", "[")):
             try:
                 settings = json.loads(session)
                 if not isinstance(settings, dict):
@@ -342,14 +323,21 @@ def create_client():
             try:
                 current = client.account_info()
             except Exception as exc:
-                if not password:
-                    raise SafetyStop(
-                        f"Saved IG_SESSION is expired or blocked on this IP ({type(exc).__name__}); "
-                        "export a fresh IG_SESSION locally."
-                    ) from exc
+                raise SafetyStop(
+                    f"Saved Instagram session could not be verified ({safe_exception(exc)}). "
+                    "No password login or automatic retry was attempted."
+                ) from None
         else:
-            client.login_by_sessionid(session)
-            current = client.account_info()
+            if len(session) <= 30 or not session[0].isdigit() or any(c.isspace() for c in session):
+                raise SafetyStop("IG_SESSION must be a settings JSON object or a valid session ID.")
+            try:
+                client.login_by_sessionid(session)
+                current = client.account_info()
+            except Exception as exc:
+                raise SafetyStop(
+                    f"Saved Instagram session could not be verified ({safe_exception(exc)}). "
+                    "No password login or automatic retry was attempted."
+                ) from None
 
     if current is None:
         if not password:
@@ -396,7 +384,7 @@ def main(argv=None):
     parser.add_argument(
         "--full-scan",
         action="store_true",
-        help="scan all historical pages even when collections already have posts",
+        help="scan all historical pages (this is already the default)",
     )
     args = parser.parse_args(argv)
     if not 1 <= args.limit <= 20:
@@ -405,26 +393,22 @@ def main(argv=None):
     order_mode = "strict"
     if args.skip_older:
         order_mode = "skip-older"
+        print("WARNING: --skip-older leaves historical posts unsaved.")
     elif args.allow_older:
         order_mode = "allow-older"
+        print("WARNING: --allow-older can put older posts above newer posts.")
     check_existing_order = not args.relax_order
+    if not check_existing_order:
+        print("WARNING: --relax-order permits an existing out-of-order collection.")
 
     reader = create_client()
+    # A partial backfill is not proof that earlier pages are complete.  Source
+    # feeds may also be ranked, so an older page is not a safe stop marker.
+    source = {username: reader.user_posts(username) for username in SOURCES}
+    # Read the target collections after the potentially lengthy source scan.
     existing = {
         key: reader.collection(key, check_order=check_existing_order) for key in COLLECTIONS
     }
-
-    cutoff: Optional[datetime] = None
-    if (
-        not args.full_scan
-        and order_mode != "allow-older"
-        and all(len(posts) > 0 for posts in existing.values())
-    ):
-        oldest_head = min(posts[0].taken_at for posts in existing.values())
-        cutoff = oldest_head - CUTOFF_BUFFER
-        print(f"Incremental scan cutoff: {cutoff.isoformat()} (use --full-scan for all history).")
-
-    source = {username: reader.user_posts(username, cutoff=cutoff) for username in SOURCES}
     plans = build_plans(
         source,
         existing,
@@ -443,39 +427,26 @@ def main(argv=None):
         print("Already up to date: no new posts to add.")
         return
 
-    planned_ops = sorted(
-        (
-            (post.taken_at, int(post.pk), key, post)
-            for key, posts in plans.items()
-            for post in posts
-        ),
-        key=lambda item: (item[0], item[1], item[2]),
-    )[: args.limit]
-    saved_by_key: dict[str, list[str]] = {key: [] for key in COLLECTIONS}
-    for _, _, key, post in planned_ops:
-        saved_by_key[key].append(post.pk)
-
     added = apply_plans(
         existing,
         plans,
-        None,
-        None,
+        lambda key: reader.collection(key, check_order=check_existing_order),
+        reader.collection_head,
         reader.save,
         args.limit,
         check_existing_order=check_existing_order,
         allow_older=(order_mode == "allow-older"),
+        verify_before_apply=False,
+        head_check_attempts=3,
+        head_retry_delay=5,
     )
-
-    for key, pks in saved_by_key.items():
-        if pks:
-            reader.verify_saved_on_first_page(key, pks)
 
     for key, spec in COLLECTIONS.items():
         print(
             f"{spec.name}: added and checked {added[key]}, "
             f"remaining from this scan {len(plans[key]) - added[key]}."
         )
-    print("Saved batch verified on collection first page(s).")
+    print("Both full collections verified after the batch.")
 
 
 if __name__ == "__main__":
@@ -483,11 +454,11 @@ if __name__ == "__main__":
     try:
         main()
     except SafetyStop as exc:
-        print(f"STOPPED: {redact(str(exc))}", file=sys.stderr)
+        print(f"STOPPED: {exc}", file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
         print(
-            f"STOPPED: Instagram access failed ({type(exc).__name__}: {redact(str(exc))}); "
+            f"STOPPED: Instagram access failed ({safe_exception(exc)}); "
             "no automatic retry.",
             file=sys.stderr,
         )
