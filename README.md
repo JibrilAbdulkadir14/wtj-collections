@@ -17,17 +17,30 @@ because it is also present on an allowed source. Stories are not included.
 
 The job does not unsave anything. If existing saves are out of order, or an
 older missing post cannot be added without placing it above newer saves, the
-job stops and reports the conflict. It checks both collections after every
-addition and stops if either collection changes unexpectedly. Instagram may
-omit unavailable posts; a completed scan cannot prove inaccessible content was
-included. A partial run is followed by a new scan before any later writes.
+job stops and reports the conflict; it never clears either collection. Both
+collection heads are checked before writes and after each addition, with a
+small retry for delayed updates, and both full collections are checked after
+the batch. A saved post may still have succeeded if the verification fails;
+inspect both collections before retrying. Instagram may omit unavailable
+posts, so even a completed scan cannot prove inaccessible content was
+included. Before a live batch, a persistent mismatch between a collection's
+reported count and its visible items stops the run for review. All source
+pages are scanned again before each batch: a partially
+filled collection is not evidence that the historical backfill is complete.
+
+The default mode preserves complete chronological ordering. The optional
+`--skip-older` leaves some posts unsaved, `--allow-older` can put old posts
+above newer ones, and `--relax-order` accepts an already unordered collection.
+None of these options is used in the scheduled workflow.
 
 ## GitHub Actions setup
 
 In **Settings → Secrets and variables → Actions**, configure repository
 secrets `IG_USERNAME` (the account name) and `IG_PASSWORD`, or `IG_USERNAME`
-and `IG_SESSION` (JSON settings saved by a successful `instagrapi` login).
-An optional `IG_PASSWORD` is used to renew an expired session. Never put a
+and `IG_SESSION` (JSON settings saved by a successful `instagrapi` login, or a
+session ID). A configured session is checked without a fresh password login;
+if verification fails, the job stops instead of automatically trying the
+password. Never put a
 password, session, or cookie in chat, source code, logs, or an artifact.
 Secrets from other repositories cannot be read or copied by GitHub Actions.
 
@@ -60,6 +73,6 @@ independent; it cannot eliminate all service-level delays or Instagram limits.
 python -m unittest discover -s tests -v
 ```
 
-Offline tests verify the source lists, exclusions, ordering, deduplication,
-resume behavior, and safety checks. They do not prove a live Instagram login
-or save succeeds.
+Offline tests verify the source lists, exclusions, pagination, ordering,
+deduplication, resume behavior, safe session handling, and safety checks.
+They do not prove a live Instagram login or save succeeds.

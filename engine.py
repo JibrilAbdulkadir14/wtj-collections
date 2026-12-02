@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import time
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 
@@ -74,8 +75,8 @@ def make_plan(
                     "A missing historical post would appear above newer posts "
                     f"({len(older_missing)} unsaved older post(s), oldest at "
                     f"{oldest_straggler.isoformat()} vs collection head "
-                    f"{newest_saved.isoformat()}). Empty the collection for a clean "
-                    "backfill, or pass --skip-older or --allow-older."
+                    f"{newest_saved.isoformat()}). No posts were added; review the "
+                    "missing historical items before changing either collection."
                 )
             if order_mode == "skip-older":
                 missing = [post for post in missing if post.taken_at >= newest_saved]
@@ -87,30 +88,34 @@ def apply_plans(
     original: Mapping[str, Sequence[Post]],
     pending: Mapping[str, Sequence[Post]],
     fetch_collection: Optional[Callable[[str], list[Post]]],
-    fetch_head_and_count: Optional[Callable[[str], tuple[list[Post], int]]],
+    fetch_head_and_count: Optional[Callable[[str], tuple[list[Post], Optional[int]]]],
     save_one: Callable[[str, Post], bool],
     limit: int,
     *,
     check_existing_order: bool = True,
     allow_older: bool = False,
+    verify_before_apply: bool = True,
+    head_check_attempts: int = 1,
+    head_retry_delay: float = 0,
 ) -> dict[str, int]:
-    """Add at most limit items overall oldest-first across collections.
+    """Add a limited batch and verify both collections around writes.
 
-    When fetch_collection / fetch_head_and_count are None (production mode),
-    redundant full-collection re-scans and per-item count polls are skipped so
-    Instagram's rate limits and cached media counts do not abort valid runs.
+    A head callback may return None for the count when Instagram's reported
+    count is cached. A final full read detects changes beyond the first page.
     """
     if not 1 <= limit <= 20:
         raise SafetyStop("The per-run limit must be between 1 and 20 writes.")
     if not original or original.keys() != pending.keys():
         raise SafetyStop("Collection plans do not match the requested collections.")
+    if head_check_attempts < 1 or head_retry_delay < 0:
+        raise SafetyStop("Invalid verification retry settings.")
 
     expected = {key: list(posts) for key, posts in original.items()}
     added = {key: 0 for key in expected}
 
     for key, posts in expected.items():
         verify_collection(posts, check_order=check_existing_order)
-        if fetch_collection is not None and list(fetch_collection(key)) != posts:
+        if verify_before_apply and fetch_collection is not None and list(fetch_collection(key)) != posts:
             raise SafetyStop("A collection changed during the scan; no posts were added.")
 
     operations = sorted(
@@ -126,21 +131,36 @@ def apply_plans(
         if fetch_head_and_count is None:
             return
         for key, posts in expected.items():
-            head, count = fetch_head_and_count(key)
-            if head != posts[: len(head)] or count != len(posts) or (posts and not head):
-                raise SafetyStop(
-                    "A collection changed or could not be verified; stopped immediately."
+            for attempt in range(head_check_attempts):
+                head, count = fetch_head_and_count(key)
+                valid = (
+                    head == posts[: len(head)]
+                    and (count is None or count == len(posts))
+                    and (not posts or bool(head))
                 )
+                if valid:
+                    break
+                if attempt + 1 == head_check_attempts:
+                    raise SafetyStop(
+                        "A collection changed or could not be verified; stopped immediately. "
+                        "A preceding save may have succeeded: inspect both collections before retrying."
+                    )
+                if head_retry_delay:
+                    time.sleep(head_retry_delay)
 
-    for _, _, key, post in operations[:limit]:
+    if operations:
         check_heads()
+    for _, _, key, post in operations[:limit]:
         posts = expected[key]
         if any(item.pk == post.pk for item in posts):
             raise SafetyStop("A planned post is already present; stopped immediately.")
         if not allow_older and posts and post.taken_at < posts[0].taken_at:
             raise SafetyStop("A post would be added out of order; stopped immediately.")
         if not save_one(key, post):
-            raise SafetyStop("Instagram did not confirm the save; stopped immediately.")
+            raise SafetyStop(
+                "Instagram did not confirm the save. It may have succeeded; "
+                "inspect both collections before retrying."
+            )
         posts.insert(0, post)
         check_heads()
         added[key] += 1

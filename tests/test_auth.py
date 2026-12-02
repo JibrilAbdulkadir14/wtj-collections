@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine import SafetyStop
-from runner import create_client
+from runner import create_client, safe_exception
 
 
 class FakeClient:
@@ -25,6 +25,9 @@ class FakeClient:
 
     def login(self, username, password):
         self.calls.append(("login", username, password))
+
+    def login_by_sessionid(self, sessionid):
+        self.calls.append(("sessionid", sessionid))
 
     def account_info(self):
         return types.SimpleNamespace(username=self.account)
@@ -77,6 +80,27 @@ class AuthenticationTests(unittest.TestCase):
         with patch.dict(os.environ, {"IG_USERNAME": "jibr.il_", "IG_SESSION": "{}"}, clear=True):
             with self.assertRaises(SafetyStop):
                 create_client()
+
+    def test_raw_session_id_is_accepted_without_password_login(self):
+        raw_session = "123456" + "x" * 40
+        with patch.dict(os.environ, {"IG_USERNAME": "jibr.il_", "IG_SESSION": raw_session}, clear=True):
+            create_client()
+        self.assertEqual(FakeClient.instances[0].calls, [("sessionid", raw_session)])
+
+    def test_failed_session_never_falls_back_to_password_login(self):
+        with patch.object(FakeClient, "account_info", side_effect=RuntimeError("private cookie data")):
+            with patch.dict(os.environ, {"IG_USERNAME": "jibr.il_", "IG_SESSION": "{}", "IG_PASSWORD": "secret"}, clear=True):
+                with self.assertRaises(SafetyStop) as stopped:
+                    create_client()
+        self.assertNotIn("private cookie data", str(stopped.exception))
+        self.assertEqual(FakeClient.instances[0].calls, [("settings", {"tls_verify": True})])
+
+    def test_exception_summary_does_not_echo_partial_secrets(self):
+        summary = safe_exception(RuntimeError("cookie=session-secret password=secret"))
+        self.assertEqual(summary, "RuntimeError")
+        class FakeRateLimit(Exception):
+            code = 429
+        self.assertEqual(safe_exception(FakeRateLimit("session-secret")), "FakeRateLimit, HTTP 429")
 
 
 if __name__ == "__main__":
