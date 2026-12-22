@@ -1,0 +1,137 @@
+name: WTJ Instagram collections
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Add posts after checking both collections (uncheck for read-only preview)
+        type: boolean
+        default: true
+      limit:
+        description: Maximum additions across both collections
+        type: choice
+        options: ['1', '5', '10', '20', '30', '50', '60']
+        default: '60'
+      full_scan:
+        description: Force full historical re-scan (clears cached creator/collection catalog)
+        type: boolean
+        default: false
+      ignore_cooldown:
+        description: Ignore active IG_COOLDOWN_UNTIL or automatic 429 cooldown
+        type: boolean
+        default: false
+  schedule:
+    # Twice daily at 9:11 AM and 9:11 PM Calgary time (America/Edmonton),
+    # staggered exactly 6 hours away from youtubers-auto-saver (3:11 AM / 3:11 PM)
+    # so both repos never make concurrent requests on the same account.
+    - cron: '11 9,21 * * *'
+      timezone: 'America/Edmonton'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wtj-instagram-collections
+  cancel-in-progress: false
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify both collections, caching, and safety rules
+        run: python -m unittest discover -s tests -v
+
+  collections:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.WTJ_INSTAGRAM_ENABLED == 'true') }}
+    needs: offline-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore persistent Instagram catalog cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache
+          key: ig-sync-cache-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ig-sync-cache-v1-
+      - name: Record initial cache checksum
+        run: |
+          mkdir -p .cache
+          HASH="$(sha256sum .cache/ig_sync_cache.json 2>/dev/null | awk '{print $1}' || true)"
+          echo "CACHE_BEFORE_HASH=$HASH" >> "$GITHUB_ENV"
+      - name: Install the isolated Instagram client
+        run: python -m pip install -r requirements.txt
+      - name: Preview or synchronize the WTJ collections
+        id: sync
+        env:
+          IG_USERNAME: ${{ secrets.IG_USERNAME }}
+          IG_PASSWORD: ${{ secrets.IG_PASSWORD }}
+          IG_SESSION: ${{ secrets.IG_SESSION }}
+          IG_COOLDOWN_UNTIL: ${{ vars.IG_COOLDOWN_UNTIL }}
+          EVENT_NAME: ${{ github.event_name }}
+          APPLY_REQUESTED: ${{ inputs.apply }}
+          APPLY_LIMIT: ${{ inputs.limit }}
+          FULL_SCAN: ${{ inputs.full_scan }}
+          IGNORE_COOLDOWN: ${{ inputs.ignore_cooldown }}
+        shell: bash
+        run: |
+          mkdir -p .cache
+          EXTRA_FLAGS=(--cache-file .cache/ig_sync_cache.json)
+          if [[ "$FULL_SCAN" == 'true' ]]; then
+            EXTRA_FLAGS+=(--full-scan)
+          fi
+          if [[ "$IGNORE_COOLDOWN" == 'true' ]]; then
+            EXTRA_FLAGS+=(--ignore-cooldown)
+          fi
+
+          set +e
+          if [[ "$EVENT_NAME" == 'schedule' ]]; then
+            python -u runner.py --apply --limit 60 "${EXTRA_FLAGS[@]}" 2>&1 | tee /tmp/run_output.log
+            RC=${PIPESTATUS[0]}
+          elif [[ "$APPLY_REQUESTED" == 'true' ]]; then
+            python -u runner.py --apply --limit "${APPLY_LIMIT:-60}" "${EXTRA_FLAGS[@]}" 2>&1 | tee /tmp/run_output.log
+            RC=${PIPESTATUS[0]}
+          else
+            python -u runner.py "${EXTRA_FLAGS[@]}" 2>&1 | tee /tmp/run_output.log
+            RC=${PIPESTATUS[0]}
+          fi
+          set -e
+          exit "$RC"
+      - name: Write step summary and detect cache updates
+        id: check_cache
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f /tmp/run_output.log && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### WTJ Instagram Sync Summary"
+              echo '```text'
+              tail -n 30 /tmp/run_output.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          AFTER_HASH="$(sha256sum .cache/ig_sync_cache.json 2>/dev/null | awk '{print $1}' || true)"
+          if [[ -f .cache/ig_sync_cache.json && "${CACHE_BEFORE_HASH:-}" != "$AFTER_HASH" ]]; then
+            echo "cache_dirty=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save persistent Instagram catalog cache
+        if: always() && steps.check_cache.outputs.cache_dirty == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache
+          key: ig-sync-cache-v1-${{ github.run_id }}-${{ github.run_attempt }}
