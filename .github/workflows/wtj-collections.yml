@@ -1,4 +1,5 @@
-name: WTJ Instagram collections
+name: wtj-collections
+run-name: wtj-collections
 
 on:
   push:
@@ -33,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wtj-instagram-collections
+  group: wtj-collections
   cancel-in-progress: false
 
 jobs:
@@ -62,7 +63,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Restore persistent Instagram catalog cache
+      - name: Restore persistent catalog cache
         uses: actions/cache/restore@v4
         with:
           path: .cache
@@ -74,7 +75,7 @@ jobs:
           mkdir -p .cache
           HASH="$(sha256sum .cache/ig_sync_cache.json 2>/dev/null | awk '{print $1}' || true)"
           echo "CACHE_BEFORE_HASH=$HASH" >> "$GITHUB_ENV"
-      - name: Install the isolated Instagram client
+      - name: Install isolated client
         run: python -m pip install -r requirements.txt
       - name: Preview or synchronize the WTJ collections
         id: sync
@@ -119,7 +120,7 @@ jobs:
         run: |
           if [[ -f /tmp/run_output.log && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             {
-              echo "### WTJ Instagram Sync Summary"
+              echo "### wtj-collections Sync Summary"
               echo '```text'
               tail -n 30 /tmp/run_output.log
               echo '```'
@@ -129,7 +130,7 @@ jobs:
           if [[ -f .cache/ig_sync_cache.json && "${CACHE_BEFORE_HASH:-}" != "$AFTER_HASH" ]]; then
             echo "cache_dirty=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Save persistent Instagram catalog cache
+      - name: Save persistent catalog cache
         if: always() && steps.check_cache.outputs.cache_dirty == 'true'
         uses: actions/cache/save@v4
         with:
